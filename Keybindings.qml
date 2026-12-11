@@ -206,6 +206,9 @@ Item {
     root.loading = false
     Qt.callLater(function() { root.startQueuedHelper() })
 
+    var result = null
+    try { result = JSON.parse(root.helperOutput || "") } catch (e) {}
+
     if (task === "setup-auto") {
       if (result && result.ok) {
         root.setupFailureDetail = ""
@@ -217,9 +220,6 @@ Item {
       if (root.opened) root.showSetupFailure()
       return
     }
-
-    var result = null
-    try { result = JSON.parse(root.helperOutput || "") } catch (e) {}
 
     if (task === "capture-start") {
       root.captureModePending = false

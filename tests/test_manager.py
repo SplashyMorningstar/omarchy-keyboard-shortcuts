@@ -688,6 +688,148 @@ class ShortcutManagerTests(unittest.TestCase):
             self.assertFalse(generated.exists())
             self.assertFalse(custom.exists())
 
+    def test_setup_handles_comment_only_menu_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindings = root / "bindings.lua"
+            menu = root / "menu.jsonc"
+            generated = root / "generated.lua"
+            custom = root / "custom.lua"
+            database = root / "bindings.json"
+            bindings.write_text("-- user bindings\n", encoding="utf-8")
+            menu.write_text("// menu header only\n// more comments\n", encoding="utf-8")
+            emitted = []
+            with (
+                patch.object(manager, "bindings_file", return_value=bindings),
+                patch.object(manager, "menu_file", return_value=menu),
+                patch.object(manager, "generated_file", return_value=generated),
+                patch.object(manager, "custom_lua_file", return_value=custom),
+                patch.object(manager, "database_file", return_value=database),
+                patch.object(manager, "backup_dir", return_value=root / "backups"),
+                patch.object(manager, "config_errors", return_value=[]),
+                patch.object(manager, "reload_hyprland", return_value=(True, "")),
+                patch.object(manager, "emit", side_effect=emitted.append),
+            ):
+                code = manager.main(["setup-auto"])
+
+            self.assertEqual(code, 0)
+            content = menu.read_text(encoding="utf-8")
+            self.assertIn("// menu header only", content)
+            self.assertIn('"setup.keybindings"', content)
+            parsed = manager.parse_jsonc(content)
+            self.assertIn("setup.keybindings", parsed)
+
+    def test_setup_handles_menu_file_with_leading_comments_and_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindings = root / "bindings.lua"
+            menu = root / "menu.jsonc"
+            generated = root / "generated.lua"
+            custom = root / "custom.lua"
+            database = root / "bindings.json"
+            bindings.write_text("-- user bindings\n", encoding="utf-8")
+            menu.write_text(
+                '{\n  // Extend menu\n  "about": {"label": "About"}\n}\n',
+                encoding="utf-8",
+            )
+            with (
+                patch.object(manager, "bindings_file", return_value=bindings),
+                patch.object(manager, "menu_file", return_value=menu),
+                patch.object(manager, "generated_file", return_value=generated),
+                patch.object(manager, "custom_lua_file", return_value=custom),
+                patch.object(manager, "database_file", return_value=database),
+                patch.object(manager, "backup_dir", return_value=root / "backups"),
+                patch.object(manager, "config_errors", return_value=[]),
+                patch.object(manager, "reload_hyprland", return_value=(True, "")),
+                patch.object(manager, "emit"),
+            ):
+                code = manager.main(["setup-auto"])
+
+            self.assertEqual(code, 0)
+            content = menu.read_text(encoding="utf-8")
+            parsed = manager.parse_jsonc(content)
+            self.assertIn("about", parsed)
+            self.assertIn("setup.keybindings", parsed)
+
+    def test_setup_restores_menu_when_resulting_jsonc_is_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindings = root / "bindings.lua"
+            menu = root / "menu.jsonc"
+            generated = root / "generated.lua"
+            custom = root / "custom.lua"
+            database = root / "bindings.json"
+            original_menu = '{\n  "keep": true\n}\n'
+            bindings.write_text("-- user bindings\n", encoding="utf-8")
+            menu.write_text(original_menu, encoding="utf-8")
+            emitted = []
+            with (
+                patch.object(manager, "bindings_file", return_value=bindings),
+                patch.object(manager, "menu_file", return_value=menu),
+                patch.object(manager, "generated_file", return_value=generated),
+                patch.object(manager, "custom_lua_file", return_value=custom),
+                patch.object(manager, "database_file", return_value=database),
+                patch.object(manager, "backup_dir", return_value=root / "backups"),
+                patch.object(manager, "config_errors", return_value=[]),
+                patch.object(manager, "reload_hyprland", return_value=(True, "")),
+                patch.object(manager, "validate_menu_content", side_effect=RuntimeError("menu JSONC is invalid")),
+                patch.object(manager, "emit", side_effect=emitted.append),
+            ):
+                code = manager.main(["setup-auto"])
+
+            self.assertEqual(code, 1)
+            self.assertFalse(emitted[0]["ok"])
+            self.assertIn("invalid", emitted[0]["message"])
+            self.assertEqual(menu.read_text(encoding="utf-8"), original_menu)
+            self.assertEqual(bindings.read_text(encoding="utf-8"), "-- user bindings\n")
+
+    def test_parse_jsonc_supports_comments_trailing_commas_and_strings(self):
+        payload = """
+        {
+          // line comment
+          "a": "http://example.com // not a comment",
+          "b": [1, 2,],
+          /* block
+             comment */
+          "c": {"nested": true,},
+        }
+        """
+        self.assertEqual(
+            manager.parse_jsonc(payload),
+            {"a": "http://example.com // not a comment", "b": [1, 2], "c": {"nested": True}},
+        )
+
+    def test_ensure_menu_entries_preserves_empty_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            menu = root / "menu.jsonc"
+            menu.write_text("{\n}\n", encoding="utf-8")
+            with (
+                patch.object(manager, "menu_file", return_value=menu),
+                patch.object(manager, "backup_dir", return_value=root / "backups"),
+            ):
+                changed = manager.ensure_menu_entries()
+
+            self.assertTrue(changed)
+            parsed = manager.parse_jsonc(menu.read_text(encoding="utf-8"))
+            self.assertIn("setup.keybindings", parsed)
+
+    def test_remove_menu_entries_refuses_to_publish_invalid_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            menu = root / "menu.jsonc"
+            menu.write_text("{\n  " + manager.menu_block() + "\n}\n", encoding="utf-8")
+            with (
+                patch.object(manager, "menu_file", return_value=menu),
+                patch.object(manager, "backup_dir", return_value=root / "backups"),
+                patch.object(manager, "validate_menu_content", side_effect=RuntimeError("menu JSONC is invalid")),
+            ):
+                removed, warning = manager.remove_menu_entries()
+
+            self.assertFalse(removed)
+            self.assertIn("invalid", warning)
+            self.assertIn("setup.keybindings", menu.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

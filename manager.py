@@ -868,6 +868,119 @@ def menu_block() -> str:
     return f"// {MENU_START}\n  " + MENU_ENTRIES.replace("\n", "\n  ") + f"\n  // {MENU_END}"
 
 
+def strip_jsonc_comments(text: str) -> str:
+    """Remove // and /* */ comments while preserving string contents."""
+    result: list[str] = []
+    index = 0
+    in_string = False
+    escaped = False
+    block_comment = False
+
+    while index < len(text):
+        char = text[index]
+        nxt = text[index + 1] if index + 1 < len(text) else ""
+
+        if block_comment:
+            if char == "*" and nxt == "/":
+                block_comment = False
+                index += 2
+                continue
+            if char in "\n\r":
+                result.append(char)
+            index += 1
+            continue
+
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+        if char == "/" and nxt == "/":
+            index += 2
+            while index < len(text) and text[index] not in "\n\r":
+                index += 1
+            continue
+        if char == "/" and nxt == "*":
+            block_comment = True
+            index += 2
+            continue
+
+        result.append(char)
+        index += 1
+
+    return "".join(result)
+
+
+def strip_trailing_commas(text: str) -> str:
+    """Remove trailing commas before } or ] outside strings."""
+    result: list[str] = []
+    index = 0
+    in_string = False
+    escaped = False
+
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < len(text) and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead < len(text) and text[lookahead] in "}]":
+                index += 1
+                continue
+
+        result.append(char)
+        index += 1
+
+    return "".join(result)
+
+
+def parse_jsonc(text: str) -> Any:
+    """Parse JSONC by stripping comments and trailing commas."""
+    stripped = strip_trailing_commas(strip_jsonc_comments(text)).strip()
+    if not stripped:
+        raise ValueError("JSONC content is empty")
+    return json.loads(stripped)
+
+
+def validate_menu_content(content: str, path: Path) -> dict[str, Any]:
+    """Ensure menu content is valid JSONC object before publishing it."""
+    try:
+        value = parse_jsonc(content)
+    except (ValueError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"cannot write {path}: resulting menu JSONC is invalid: {error}") from error
+    if not isinstance(value, dict):
+        raise RuntimeError(f"cannot write {path}: menu JSONC must contain a top-level object")
+    return value
+
+
 def find_menu_block(current: str) -> tuple[int, int] | None:
     start_marker = f"// {MENU_START}"
     end_marker = f"// {MENU_END}"
@@ -879,6 +992,8 @@ def find_menu_block(current: str) -> tuple[int, int] | None:
         raise RuntimeError("the managed menu markers are incomplete")
     start = current.index(start_marker)
     end = current.index(end_marker, start) + len(end_marker)
+    if current.count(start_marker) != 1 or current.count(end_marker) != 1:
+        raise RuntimeError("the managed menu markers appear more than once")
     return start, end
 
 
@@ -905,15 +1020,21 @@ def ensure_menu_entries() -> bool:
 
     # Find the last closing brace and insert before it.
     last_brace = current.rfind("}")
+    stripped_current = strip_jsonc_comments(current).strip()
     if last_brace == -1:
-        raise RuntimeError(f"cannot parse {path}: no closing brace found")
+        if stripped_current:
+            raise RuntimeError(f"cannot parse {path}: no closing brace found")
+        # Comment-only/empty file: keep existing comments and add a valid object.
+        prefix = current.rstrip()
+        updated = (prefix + "\n" if prefix else "") + "{\n  " + menu_block() + "\n}\n"
+    else:
+        before = current[:last_brace]
+        stripped_before = strip_jsonc_comments(before)
+        needs_comma = bool(re.search(r'[}\]"0-9eE]|true|false|null', stripped_before))
+        separator = ",\n  " if needs_comma else "\n  "
+        updated = before.rstrip() + separator + menu_block() + "\n}\n"
 
-    before = current[:last_brace].rstrip()
-    # Add a comma after the previous entry if the content before the brace is non-empty JSON
-    # (i.e. not just whitespace/comments).
-    needs_comma = bool(re.search(r'[}\]"0-9]', before.split("//")[0] if "//" in before else before))
-    separator = ",\n  " if needs_comma else "\n  "
-    updated = before + separator + menu_block() + "\n}\n"
+    validate_menu_content(updated, path)
 
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     backup_file(path)
@@ -951,6 +1072,11 @@ def remove_menu_entries() -> tuple[bool, str | None]:
     updated = pattern.sub("", current, count=1)
     if updated == current:
         return False, "couldn't remove the managed menu block"
+
+    try:
+        validate_menu_content(updated, path)
+    except RuntimeError as error:
+        return False, str(error)
 
     mode = path.stat().st_mode & 0o777
     backup_file(path)
